@@ -88,10 +88,58 @@ static void exec_ps2(u32 entry, int argc, char **argv)
     }
 }
 
+#define START_ARGS_MAX 16
+#define START_ARGS_TEXT 256
+
+/* The block that ps2link passes in a0 when it starts a program as a thread (struct sargs_start). */
+typedef struct {
+    int pid;
+    int argc;
+    char *argv[START_ARGS_MAX];
+    char payload[START_ARGS_TEXT];
+} StartArgs;
+
+static int is_ram_address(u32 address)
+{
+    return address != 0 && address < 0x02000000u;
+}
+
+/* If the kernel holds no launch arguments, copies the ones in the ps2link block at `a0` into stub_args. */
+static void take_start_args(u32 a0)
+{
+    int *sargs = (int *)(stub_args + 4);
+    const StartArgs *start = (const StartArgs *)a0;
+
+    if (sargs[0] > 0 || !is_ram_address(a0) || (a0 & 3) != 0)
+        return;
+    if (start->argc <= 0 || start->argc > START_ARGS_MAX)
+        return;
+
+    char **argv = (char **)&sargs[1];
+    char *text = (char *)&argv[START_ARGS_MAX];
+    char *end = text + START_ARGS_TEXT;
+    int count = 0;
+
+    for (; count < start->argc && text < end; count++) {
+        const char *arg = start->argv[count];
+        if (!is_ram_address((u32)arg))
+            break;
+
+        argv[count] = text;
+        while (*arg != 0 && text < end - 1)
+            *text++ = *arg++;
+        *text++ = 0;
+    }
+
+    sargs[0] = count;
+}
+
 void main(int argc, char **argv) __attribute__((noreturn));
 
 void main(int argc, char **argv)
 {
+    take_start_args((u32)argc);
+
     PackedHeader *hdr = (PackedHeader *)g_payload_ptr;
     u8 *cursor = (u8 *)(hdr + 1);
 
@@ -121,9 +169,8 @@ void main(int argc, char **argv)
     flush_cache(0); /* writeback dcache */
     flush_cache(2); /* invalidate icache so the code we just wrote is visible */
 
-    /* crt0.s's SetupThread made the kernel store the launch arguments in stub_args (behind a pid
-     * word); hand them to ExecPS2, which copies them for the payload's own start-up. The payload can
-     * have overwritten the memory the kernel originally held them in. */
+    /* stub_args holds the launch arguments behind a pid word: from the kernel (crt0.s's SetupThread)
+     * or from ps2link (take_start_args). ExecPS2 copies them for the payload's own start-up. */
     int *sargs = (int *)(stub_args + 4);
     int launch_argc = sargs[0];
     exec_ps2(hdr->original_entry, launch_argc, launch_argc > 0 ? (char **)&sargs[1] : 0);
